@@ -1,27 +1,26 @@
-# STM32F4 / FreeRTOS 多传感器监测终端 · 公开演示
+# STM32F4 / FreeRTOS 多传感器监测终端
 
-展示便携监测终端的数据链路和 OTA 固件暂存流程。C11 主机演示用内存模拟外部 Flash，并以可复现的样例验证版本检查、CRC32 和分包重传。
+包含可接入 STM32CubeIDE 工程的 HAL / FreeRTOS 采集任务及独立 OTA 暂存库。
 
-## 项目架构
+| 目录 | 职责 |
+| --- | --- |
+| firmware/ | HAL I²C 访问 MPU6050，FreeRTOS 周期采集，用深度为 1 的队列将最新样本送到显示任务 |
+| include/ota.h、src/ota.c | 存储回调、版本检查、顺序分包、重复包读取比对、按块读回 CRC32 |
+| src/main.c | 内存存储后端与异常场景验证 |
 
-| 模块 | 简历项目中的技术 | 本仓库的可验证范围 |
-| --- | --- | --- |
-| 采集与调度 | FreeRTOS、MPU6050 / I²C、消息队列、信号量 | 给出任务与数据职责 |
-| 交互与显示 | LVGL、SPI DMA 双缓冲、按键事件 | 给出缓冲所有权和完成事件的集成办法 |
-| 存储与 OTA | W25Q64、BLE 分包、Bootloader、CRC 校验 | 模拟分包写入、重传确认、版本检查、完整性验证 |
+## 接入 STM32F4
 
-采集任务将传感器样本交给队列，GUI 任务消费样本并独占 LVGL 调用。SPI DMA 传输期间由驱动持有正在发送的缓冲区，完成回调通知 GUI 回收。OTA 接收任务串行写入暂存区，完整校验后才允许产生升级就绪状态。实际 Bootloader 还需要持久化升级标志和电源中断恢复设计，CRC32 适用于完整性检查，固件来源验证需另外实现。
+1. 在 STM32CubeIDE 工程中启用 HAL I²C 和原生 FreeRTOS。开启动态分配，配置两级应用优先级及 INCLUDE_vTaskDelete、INCLUDE_vTaskDelay、INCLUDE_vTaskDelayUntil。
+2. 加入 firmware/monitor_app.c 和头文件。CubeMX 初始化 I²C 后、启动调度器前，构造 MonitorConfig 并调用 monitor_start。地址填 MPU6050 的 7 位地址 0x68 或 0x69。
+3. on_sample 回调在显示任务上下文执行，收到的是 MPU6050 原始有符号样本。回调应及时返回，sample 指针仅在本次调用有效。可在回调里接入自己的显示适配器。若共用 I²C 总线，由板级集成提供互斥。
+4. OTA 模块可在 BLE 接收任务中使用。实现 OtaStorage 的 erase / write / read 回调，把相对偏移映射到 W25Q64 的独立暂存分区。Flash 后端负责扇区对齐擦除、跨页写入和等待写完成。初次调用前将 OtaSession 清零，对同一会话的调用由单一任务串行执行。
 
-## 构建和运行
+OTA 顺序是 ota_begin → ota_stage → ota_finish。CRC32 校验直接读回暂存区。成功后 ota.ready 仅表明镜像完整；实际安装、断电恢复、签名认证和 Bootloader 跳转由设备工程实现。仓库提供任务与 OTA 接口，BLE 服务、LVGL 页面和板级引脚由使用者接入。
 
-需要 C11 编译器和 CMake 3.16+。
+## 在电脑上验证 OTA
 
     cmake -S . -B build
     cmake --build build
     ctest --test-dir build -C Debug --output-on-failure
 
-验证 CRC32 标准测试向量、旧版本拒收、越界和乱序拒收、相同分包重传、错误 CRC 拒绝及成功验证。测试入口位于 src/main.c。
-
-这是根据简历描述重新实现的主机端演示，板级固件和真实 BLE、显示、Flash 设备接入属于实机工程。
-
-Windows 使用 MinGW Makefiles 生成器时，建议将仓库放在仅含 ASCII 字符的路径下。
+测试覆盖越界、乱序、冲突重传、旧版本、读回损坏、CRC32 及异常后重试。Windows 上使用 MinGW Makefiles 时，建议在纯 ASCII 路径构建。

@@ -1,100 +1,56 @@
-#include <stdbool.h>
-#include <stddef.h>
-#include <stdint.h>
+#include "ota.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-enum { STAGING_CAPACITY = 256 };
-
-typedef struct {
-    uint8_t storage[STAGING_CAPACITY];
-    size_t expected;
-    size_t written;
-    uint32_t expected_crc;
-    bool active;
-    bool ready;
-} OtaSession;
-
-static uint32_t crc32(const uint8_t *bytes, size_t size)
+static bool clear(void *buffer, size_t size)
 {
-    uint32_t crc = UINT32_MAX;
-    for (size_t i = 0; i < size; ++i) {
-        crc ^= bytes[i];
-        for (unsigned bit = 0; bit < 8; ++bit) {
-            uint32_t mask = 0u - (crc & 1u);
-            crc = (crc >> 1) ^ (UINT32_C(0xedb88320) & mask);
-        }
-    }
-    return crc ^ UINT32_MAX;
-}
-
-static bool begin(OtaSession *session, uint32_t installed, uint32_t candidate,
-                  size_t expected, uint32_t expected_crc)
-{
-    if (session->active || candidate <= installed || expected == 0 ||
-        expected > sizeof session->storage) {
-        return false;
-    }
-    *session = (OtaSession){.expected = expected, .expected_crc = expected_crc,
-                            .active = true};
+    memset(buffer, 0xff, size);
     return true;
 }
 
-static bool stage(OtaSession *session, size_t offset, const uint8_t *bytes, size_t size)
+static bool write_bytes(void *buffer, size_t offset, const uint8_t *data, size_t size)
 {
-    if (!session->active || size == 0 || offset > session->written ||
-        size > session->expected - offset) {
-        return false;
-    }
-    if (offset < session->written) {
-        return size <= session->written - offset &&
-               memcmp(session->storage + offset, bytes, size) == 0;
-    }
-    memcpy(session->storage + offset, bytes, size);
-    session->written += size;
+    memcpy((uint8_t *)buffer + offset, data, size);
     return true;
 }
 
-static bool finish(OtaSession *session)
+static bool read_bytes(void *buffer, size_t offset, uint8_t *data, size_t size)
 {
-    if (!session->active || session->written != session->expected) {
-        return false;
-    }
-    session->active = false;
-    session->ready = crc32(session->storage, session->written) == session->expected_crc;
-    return session->ready;
+    memcpy(data, (uint8_t *)buffer + offset, size);
+    return true;
 }
 
-static void check(bool condition, const char *scenario)
+static void check(bool ok, const char *label)
 {
-    if (!condition) {
-        fprintf(stderr, "FAIL: %s\n", scenario);
+    printf("%s: %s\n", ok ? "PASS" : "FAIL", label);
+    if (!ok) {
         exit(EXIT_FAILURE);
     }
-    printf("PASS: %s\n", scenario);
 }
 
 int main(void)
 {
-    OtaSession session = {0};
+    uint8_t flash[256];
+    OtaStorage storage = {flash, sizeof flash, clear, write_bytes, read_bytes};
+    OtaSession ota = {0};
     const uint8_t image[] = "123456789";
     size_t size = sizeof image - 1;
-    uint32_t expected = UINT32_C(0xcbf43926);
-    check(crc32(image, size) == expected, "CRC32 reference vector");
-    check(!begin(&session, 2, 1, size, expected), "older version rejected");
-    check(begin(&session, 2, 3, size, 0), "valid manifest accepted");
-    check(!stage(&session, 2, image, 3), "out of order chunk rejected");
-    check(!stage(&session, 0, image, size + 1), "oversized chunk rejected");
-    check(stage(&session, 0, image, size), "firmware staged");
-    check(!finish(&session) && !session.ready, "CRC mismatch blocked");
-
-    check(begin(&session, 2, 3, size, expected), "retry after failed verification");
-    check(stage(&session, 0, image, 4), "first chunk written");
-    check(!finish(&session), "incomplete image cannot be finalized");
-    check(stage(&session, 0, image, 4), "identical retransmission accepted");
-    check(!stage(&session, 0, image + 1, 4), "conflicting retransmission rejected");
-    check(stage(&session, 4, image + 4, size - 4), "remaining bytes written");
-    check(finish(&session) && session.ready, "verified image ready for bootloader");
+    uint32_t crc = UINT32_C(0xcbf43926);
+    check(!ota_begin(&ota, storage, 2, 1, size, crc), "reject old version");
+    check(ota_begin(&ota, storage, 2, 3, size, crc), "start staging");
+    check(!ota_begin(&ota, storage, 2, 4, size, crc), "reject overlapping session");
+    check(!ota_stage(&ota, 1, image, 3), "reject out-of-order data");
+    check(!ota_stage(&ota, 0, image, size + 1), "reject oversized data");
+    check(ota_stage(&ota, 0, image, 3), "stage first chunk");
+    check(!ota_finish(&ota), "reject incomplete image");
+    check(ota_stage(&ota, 0, image, 3), "accept matching retransmission");
+    check(!ota_stage(&ota, 0, image + 1, 3), "reject conflicting retransmission");
+    check(ota_stage(&ota, 3, image + 3, size - 3), "stage remaining bytes");
+    flash[0] ^= 1u;
+    check(!ota_finish(&ota) && !ota.ready, "detect corruption from storage readback");
+    check(ota_begin(&ota, storage, 2, 3, size, crc), "restart after failure");
+    check(ota_stage(&ota, 0, image, size), "stage full image");
+    check(ota_finish(&ota) && ota.ready, "verify standard CRC vector");
     return EXIT_SUCCESS;
 }
